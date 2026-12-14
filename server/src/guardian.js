@@ -80,14 +80,16 @@ function snapshot(record) {
 }
 
 function pushData(state) {
-  const data = {};
-  for (const [key, value] of Object.entries(state)) {
-    if (key !== "history" && value != null && typeof value !== "object") data[key] = String(value);
-  }
-  // The monitor can fetch full geometry. Do not let a long route suppress an emergency alert.
-  for (const field of ["routePoints", "routeLink", "destination", "mapsLink"]) {
-    if (Buffer.byteLength(JSON.stringify(data)) <= 3550) break;
-    delete data[field];
+  // Only the authenticated monitor fetches location, routes and optional speech excerpts.
+  // Use fixed text for FCM and lock-screen notifications, including retries.
+  const [title, body] = LABELS[state.type];
+  const data = { title, body };
+  for (const key of [
+    "type", "status", "tripId", "eventId", "eventType", "tripStatus", "version",
+    "updatedAt", "eventAt", "startedAt", "completedAt", "expectedArrivalAt",
+    "dangerAt", "deviatedAt", "overdueAt", "acknowledgedAt", "delivery",
+  ]) {
+    if (state[key] != null) data[key] = String(state[key]);
   }
   return data;
 }

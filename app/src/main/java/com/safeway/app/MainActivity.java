@@ -79,6 +79,10 @@ public class MainActivity extends AppCompatActivity {
     private AppDatabase db;
 
     private TextView headerSubtitle;
+    private View deliveryPanel;
+    private TextView deliveryText;
+    private View retryDelivery;
+    private long nextDeliveryCheck;
     private TextView statusBadge;
     private TextView stateTitle;
     private TextView stateDescription;
@@ -158,6 +162,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        GuardianOutbox.resume(prefs);
+        nextDeliveryCheck = 0;
         prefs.registerOnSharedPreferenceChangeListener(navigationListener);
         if (walkingMapStarted && walkingRouteMap != null) {
             walkingRouteMap.resume();
@@ -180,6 +186,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void bindViews() {
         headerSubtitle = findViewById(R.id.headerSubtitle);
+        deliveryPanel = findViewById(R.id.guardianDeliveryPanel);
+        deliveryText = findViewById(R.id.guardianDeliveryText);
+        retryDelivery = findViewById(R.id.retryGuardianDeliveryButton);
         statusBadge = findViewById(R.id.statusBadge);
         stateTitle = findViewById(R.id.stateTitle);
         stateDescription = findViewById(R.id.stateDescription);
@@ -208,6 +217,12 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void bindEvents() {
+        retryDelivery.setOnClickListener(v -> GuardianOutbox.retry(prefs, (ok, message) -> {
+            if (!isFinishing() && !isDestroyed()) {
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                renderDelivery(prefs.getBoolean(SafeWayPrefs.RETURNING, false));
+            }
+        }));
         startButton.setOnClickListener(v -> openRouteBeforeStart());
         completeButton.setOnClickListener(v -> completeReturn());
         themePinkButton.setOnClickListener(v -> selectTheme(SafeWayTheme.THEME_PINK));
@@ -278,6 +293,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void startReturnAndShowLocationNotification() {
+        if (prefs.getBoolean(SafeWayPrefs.RETURNING, false)) return;
         if (!prefs.getBoolean(SafeWayPrefs.ROUTE_NAVIGABLE, false)) {
             Toast.makeText(this, "실제 도보 경로를 먼저 계산해주세요.", Toast.LENGTH_LONG).show();
             return;
@@ -287,6 +303,12 @@ public class MainActivity extends AppCompatActivity {
                 .remove(SafeWayPrefs.NAV_STATE)
                 .remove(SafeWayPrefs.NAV_ALERT_TIME)
                 .putBoolean(SafeWayPrefs.RETURNING, true)
+                .putString(SafeWayPrefs.TRIP_ID, java.util.UUID.randomUUID().toString())
+                .putString(SafeWayPrefs.TRIP_LINK_ID, prefs.getString(SafeWayPrefs.GUARDIAN_LINK_ID, ""))
+                .remove(SafeWayPrefs.POSITION_SEQ)
+                .remove(SafeWayPrefs.DELIVERY_QUEUE)
+                .remove(SafeWayPrefs.DELIVERY_RESULT)
+                .remove(SafeWayPrefs.LOCATION_SYNC_FAILURE)
                 .putLong(SafeWayPrefs.START_TIME, System.currentTimeMillis())
                 .putInt(SafeWayPrefs.EXPECTED_MINUTES, expectedMinutes)
                 .putBoolean(SafeWayPrefs.USED_AI_CALL, false)
@@ -334,7 +356,7 @@ public class MainActivity extends AppCompatActivity {
                 dateFormat.format(new Date(endMillis))
         );
 
-        PushAlertClient.sendReturnCompleted(this, durationMinutes, expectedMinutes, null);
+        PushAlertClient.sendReturnCompleted(this, durationMinutes, this::onGuardianEvent);
 
         stopReturnLocationService();
         prefs.edit()
@@ -379,8 +401,39 @@ public class MainActivity extends AppCompatActivity {
         stopService(new Intent(this, ReturnLocationService.class));
     }
 
+    private void onGuardianEvent(boolean accepted, String message) {
+        if (isDestroyed() || isFinishing()) return;
+        renderDelivery(prefs.getBoolean(SafeWayPrefs.RETURNING, false));
+        if (!accepted) Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void renderDelivery(boolean active) {
+        JSONObject r = GuardianOutbox.result(prefs);
+        String status = r.optString("delivery");
+        if (status.isEmpty()) status = GuardianOutbox.configuration(prefs);
+        deliveryPanel.setVisibility(active || r.has("eventId") ? View.VISIBLE : View.GONE);
+        long ack = r.optLong("acknowledgedAt");
+        String line = GuardianProtocol.eventName(r.optString("type")) + " 알림 · "
+                + GuardianProtocol.deliveryText(status, ack);
+        if (ack > 0) line += " " + timeFormat.format(new Date(ack));
+        if (active && !hasLocationPermission()) {
+            line += "\n위치 권한이 없어 현재 위치를 추적할 수 없습니다.";
+        } else if (active && prefs.getBoolean(SafeWayPrefs.LOCATION_SYNC_FAILURE, false)) {
+            line += "\n보호자에게 최신 위치를 공유하지 못했습니다.";
+        }
+        if (!line.contentEquals(deliveryText.getText())) deliveryText.setText(line);
+        retryDelivery.setVisibility(ack == 0 && ("offline".equals(status) || "failed".equals(status))
+                ? View.VISIBLE : View.GONE);
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (r.has("version") && now >= nextDeliveryCheck && (active || ack == 0)) {
+            nextDeliveryCheck = now + 5000;
+            GuardianOutbox.refresh(prefs);
+        }
+    }
+
     private void updateStateUi() {
         boolean returning = prefs.getBoolean(SafeWayPrefs.RETURNING, false);
+        renderDelivery(returning);
         long startMillis = prefs.getLong(SafeWayPrefs.START_TIME, 0L);
         int expectedMinutes = prefs.getInt(SafeWayPrefs.EXPECTED_MINUTES, 20);
 
@@ -398,7 +451,9 @@ public class MainActivity extends AppCompatActivity {
             nearbyMemoTitle.setVisibility(View.GONE);
             nearbyMemoList.setVisibility(View.GONE);
             stateTitle.setText("귀가 전");
-            stateDescription.setText("시작하면 보호자에게 푸시 알림이 전송됩니다.");
+            String setup = GuardianOutbox.configuration(prefs);
+            stateDescription.setText(setup.isEmpty() ? getString(R.string.guardian_start_info)
+                    : GuardianProtocol.deliveryText(setup, 0));
             return;
         }
 
@@ -408,7 +463,7 @@ public class MainActivity extends AppCompatActivity {
         int progressPercent = expectedSeconds == 0 ? 0 : (int) Math.min(100, elapsedSeconds * 100 / expectedSeconds);
         long remainingSeconds = expectedSeconds - elapsedSeconds;
 
-        headerSubtitle.setText("보호자에게 시작 알림을 보냈어요.");
+        headerSubtitle.setText("귀가 진행 상황과 보호자 알림을 확인하세요.");
         statusBadge.setText("귀가 중");
         statusBadge.setTextColor(ContextCompat.getColor(this, R.color.safeway_primary));
         statusBadge.setBackgroundResource(R.drawable.bg_primary_soft);
@@ -429,7 +484,7 @@ public class MainActivity extends AppCompatActivity {
         updateProgressWidth(progressPercent);
 
         timerWarning.setVisibility(View.VISIBLE);
-        if (remainingSeconds >= 0) {
+        if (remainingSeconds > 0) {
             warningTitle.setText("예상 시간까지 " + Math.max(1, remainingSeconds / 60) + "분 남음");
         } else {
             warningTitle.setText("예상 귀가 시간이 지났습니다.");
@@ -1027,6 +1082,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void requestSingleLocationUpdate(LocationManager locationManager) {
+        final String trip = prefs.getString(SafeWayPrefs.TRIP_ID, "");
         String provider = null;
         if (locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
             provider = LocationManager.NETWORK_PROVIDER;
@@ -1044,11 +1100,13 @@ public class MainActivity extends AppCompatActivity {
             locationManager.requestSingleUpdate(provider, new LocationListener() {
                 @Override
                 public void onLocationChanged(Location location) {
+                    if (trip.isEmpty() || !prefs.getBoolean(SafeWayPrefs.RETURNING, false)
+                            || !trip.equals(prefs.getString(SafeWayPrefs.TRIP_ID, ""))) return;
                     walkingCurrentLatLng = LatLng.from(location.getLatitude(), location.getLongitude());
                     ReturnTrackRecorder.record(MainActivity.this, location);
                     renderWalkingRoutePanel();
                     showReturnNotification(location);
-                    sendGuardianReturnPush(location);
+                    PushAlertClient.sendReturnLocationUpdate(MainActivity.this, location, null);
                 }
 
                 @Override
@@ -1141,7 +1199,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void sendGuardianReturnPush(Location location) {
-        PushAlertClient.sendReturnStarted(this, location, null);
+        PushAlertClient.sendReturnStarted(this, location, this::onGuardianEvent);
     }
 
     private static final class WalkingGuide {

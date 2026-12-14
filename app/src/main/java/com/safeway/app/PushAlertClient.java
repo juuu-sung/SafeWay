@@ -19,6 +19,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -52,19 +53,21 @@ final class PushAlertClient {
         final String guardianPhone;
         final String guardianRelation;
         final String guardianToken;
+        final String linkId;
         final boolean linkNotificationSent;
 
         GuardianLinkResult(String guardianName, String guardianPhone, String guardianRelation,
-                           String guardianToken, boolean linkNotificationSent) {
+                           String guardianToken, String linkId, boolean linkNotificationSent) {
             this.guardianName = guardianName == null ? "" : guardianName;
             this.guardianPhone = guardianPhone == null ? "" : guardianPhone;
             this.guardianRelation = guardianRelation == null ? "" : guardianRelation;
             this.guardianToken = guardianToken == null ? "" : guardianToken;
+            this.linkId = linkId;
             this.linkNotificationSent = linkNotificationSent;
         }
     }
 
-    private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
+    static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final int MAX_GUARDIAN_ROUTE_POINTS = 80;
     private static final long LIVE_LOCATION_UPDATE_INTERVAL_MS = 5000L;
@@ -78,7 +81,7 @@ final class PushAlertClient {
     }
 
     static void createGuardianPairingCode(String serverUrl, String guardianName, String guardianPhone,
-                                          String guardianRelation, String guardianToken,
+                                          String guardianRelation, String guardianToken, String monitorKey,
                                           PairingCodeCallback callback) {
         String normalizedUrl = normalizeBaseUrl(serverUrl);
         String token = guardianToken == null ? "" : guardianToken.trim();
@@ -95,6 +98,7 @@ final class PushAlertClient {
             HttpURLConnection connection = null;
             try {
                 JSONObject payload = new JSONObject();
+                payload.put("monitorKey", monitorKey);
                 payload.put("guardianName", guardianName == null ? "보호자" : guardianName);
                 payload.put("guardianPhone", guardianPhone == null ? "" : guardianPhone);
                 payload.put("guardianRelation", guardianRelation == null ? "보호자" : guardianRelation);
@@ -154,10 +158,11 @@ final class PushAlertClient {
                             response.optString("guardianPhone", ""),
                             response.optString("guardianRelation", "보호자"),
                             response.optString("guardianToken", ""),
+                            response.getString("linkId"),
                             response.optBoolean("linkNotificationSent", false)
                     );
                     postGuardianLink(callback, true, result, result.linkNotificationSent
-                            ? "보호자와 연동되었습니다. 보호자 폰으로 확인 알림을 보냈습니다."
+                            ? "보호자와 연동되었습니다. 연동 알림 발송 요청이 접수되었습니다."
                             : "보호자와 연동되었습니다. 보호자 폰 알림은 테스트 알림으로 확인해주세요.");
                 } else {
                     postGuardianLink(callback, false, null,
@@ -177,7 +182,8 @@ final class PushAlertClient {
 
     static void unlinkGuardian(Context context, Callback callback) {
         SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
+        String serverUrl = baseUrl(prefs);
+        String linkId = prefs.getString(SafeWayPrefs.GUARDIAN_LINK_ID, "");
         String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
         String token = guardianToken == null ? "" : guardianToken.trim();
         if (serverUrl.isEmpty()) {
@@ -194,6 +200,7 @@ final class PushAlertClient {
             try {
                 JSONObject payload = new JSONObject();
                 payload.put("guardianToken", token);
+                payload.put("linkId", linkId);
                 connection = openJsonPost(serverUrl + "/guardians/unlink", payload);
                 int status = connection.getResponseCode();
                 String responseBody = readResponse(connection);
@@ -215,136 +222,214 @@ final class PushAlertClient {
         });
     }
 
+    static final class ServerError extends java.io.IOException {
+        final int code;
+        ServerError(int code) { super("HTTP " + code); this.code = code; }
+    }
+
+    static String baseUrl(SharedPreferences prefs) {
+        return normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
+    }
+
+    static JSONObject request(String url, JSONObject input) throws Exception {
+        HttpURLConnection c = openJsonPost(url, input);
+        try {
+            int status = c.getResponseCode();
+            if (status < 200 || status >= 300) throw new ServerError(status);
+            JSONObject output = parseJsonObject(readResponse(c));
+            if (!output.optBoolean("ok")) throw new ServerError(502);
+            return output;
+        } finally {
+            c.disconnect();
+        }
+    }
+
+    static JSONObject withLink(SharedPreferences p, JSONObject payload) throws JSONException {
+        return payload.put("guardianToken", p.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, ""))
+                .put("linkId", p.getString(SafeWayPrefs.GUARDIAN_LINK_ID, ""));
+    }
+
+    private static JSONObject monitorRequest(SharedPreferences p) throws JSONException {
+        return new JSONObject().put("guardianToken", p.getString(SafeWayPrefs.DEVICE_PUSH_TOKEN, ""))
+                .put("monitorKey", p.getString(SafeWayPrefs.MONITOR_KEY, ""));
+    }
+
     static void fetchLatestGuardianStatus(Context context, Callback callback) {
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.DEVICE_PUSH_TOKEN, "");
-        if (guardianToken == null || guardianToken.trim().isEmpty()) {
-            guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        }
-
-        if (serverUrl.isEmpty()) {
-            post(callback, false, "푸시 서버 주소를 입력해주세요.");
+        SharedPreferences p = SafeWayPrefs.get(context);
+        String server = baseUrl(p);
+        String device = p.getString(SafeWayPrefs.DEVICE_PUSH_TOKEN, "");
+        if (server.isEmpty() || device.isEmpty()) {
+            post(callback, false, "서버 주소와 이 기기의 알림 연결을 확인해주세요.");
             return;
         }
-        if (guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "이 기기의 푸시 토큰이 아직 없습니다.");
-            return;
-        }
-
-        String token = guardianToken.trim();
         EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
             try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", token);
-
-                connection = openJsonPost(serverUrl + "/guardians/status", payload);
-                int status = connection.getResponseCode();
-                String responseBody = readResponse(connection);
-                JSONObject response = parseJsonObject(responseBody);
-                if (status >= 200 && status < 300 && response.optBoolean("ok")) {
-                    JSONObject state = response.optJSONObject("state");
-                    if (!response.optBoolean("hasStatus") || state == null) {
-                        post(callback, false, "서버에 저장된 귀가 상태가 아직 없습니다.");
-                        return;
-                    }
-                    saveGuardianStatusToPrefs(context, state);
-                    post(callback, true, "서버에서 보호자 모니터 상태를 불러왔습니다.");
-                } else {
-                    post(callback, false, response.optString("error", "보호자 상태 조회 실패: " + status));
+                JSONObject response = request(server + "/guardians/status", monitorRequest(p)
+                        .put("knownVersion", p.getLong(SafeWayPrefs.MONITOR_SYNC_VERSION, 0)));
+                if (!device.equals(p.getString(SafeWayPrefs.DEVICE_PUSH_TOKEN, "")) || !server.equals(baseUrl(p))) {
+                    post(callback, false, "연결 정보가 변경되었습니다.");
+                    return;
                 }
-            } catch (JSONException e) {
-                post(callback, false, "보호자 상태 조회 실패: 서버를 최신 코드로 재시작해주세요.");
+                if (response.optBoolean("unchanged")) {
+                    post(callback, true, "최신 상태입니다.");
+                    return;
+                }
+                JSONObject state = response.optJSONObject("state");
+                if (state == null) {
+                    post(callback, false, response.optBoolean("needsPairing")
+                            ? "새 연동 코드로 보호자를 다시 연결해주세요." : "서버에 저장된 귀가 상태가 없습니다.");
+                    return;
+                }
+                saveGuardianStatusToPrefs(p, state);
+                post(callback, true, "보호자 상태를 갱신했습니다.");
             } catch (Exception e) {
-                post(callback, false, buildConnectionFailureMessage("보호자 상태 조회 실패", serverUrl, e));
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
+                post(callback, false, e instanceof ServerError && ((ServerError)e).code == 403
+                        ? "보호자 연결을 다시 확인해주세요." : "새로고침 실패 · 마지막 수신 상태입니다.");
             }
         });
     }
 
-    static void sendReturnStarted(Context context, Location location, Callback callback) {
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        String guardianName = prefs.getString(SafeWayPrefs.GUARDIAN_NAME, "보호자");
-        String destination = prefs.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
-        String routeDestination = getRouteDestination(prefs, destination);
-        String routePoints = compactRoutePoints(prefs.getString(SafeWayPrefs.ROUTE_LAST_POINTS, ""));
-        int expectedMinutes = prefs.getInt(SafeWayPrefs.ROUTE_EXPECTED_MINUTES, 0);
-        boolean shareLiveLocation = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true);
-        boolean shareRouteDetails = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true);
-
-        if (serverUrl.isEmpty() || guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "푸시 서버 주소 또는 보호자 토큰이 없습니다.");
-            return;
-        }
-
+    static void confirmGuardian(SharedPreferences p, String tripId, String eventId, Callback callback) {
+        String server = baseUrl(p);
         EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
             try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", guardianToken.trim());
-                payload.put("guardianName", guardianName);
-                payload.put("title", "SafeWay 안심귀가 알림");
-                payload.put("status", "active");
-                if (shareRouteDetails && expectedMinutes > 0) {
-                    payload.put("expectedMinutes", String.valueOf(expectedMinutes));
-                }
-                boolean hasDestination = shareRouteDetails && destination != null && !destination.trim().isEmpty();
-                if (hasDestination) {
-                    payload.put("destination", destination.trim());
-                }
-                if (shareRouteDetails && !routePoints.isEmpty()) {
-                    payload.put("routePoints", routePoints);
-                }
-                if (shareLiveLocation && location != null) {
-                    String mapsLink = buildMapsLink(location);
-                    if (hasDestination) {
-                        payload.put("routeLink", buildDirectionsLink(location, routeDestination));
-                    }
-                    payload.put("body", hasDestination
-                            ? "안심귀가가 시작되었습니다. 알림을 눌러 귀가 경로를 확인하세요."
-                            : "안심귀가가 시작되었습니다. 알림을 눌러 현재 위치를 확인하세요.");
-                    payload.put("mapsLink", mapsLink);
-                    payload.put("latitude", String.format(Locale.US, "%.7f", location.getLatitude()));
-                    payload.put("longitude", String.format(Locale.US, "%.7f", location.getLongitude()));
-                } else if (hasDestination) {
-                    payload.put("body", "안심귀가가 시작되었습니다. 목적지와 계획 경로를 확인하세요.");
-                } else {
-                    payload.put("body", "안심귀가가 시작되었습니다. 위치를 확인하는 중입니다.");
-                }
-
-                URL url = new URL(serverUrl + "/alerts/return-started");
-                connection = (HttpURLConnection) url.openConnection();
-                connection.setRequestMethod("POST");
-                connection.setConnectTimeout(6000);
-                connection.setReadTimeout(6000);
-                connection.setDoOutput(true);
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-                connection.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream output = connection.getOutputStream()) {
-                    output.write(bytes);
-                }
-
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "보호자 푸시 알림을 요청했습니다.");
-                } else {
-                    post(callback, false, "푸시 서버 응답 오류: " + status);
-                }
+                JSONObject input = monitorRequest(p).put("tripId", tripId).put("eventId", eventId);
+                JSONObject state = request(server + "/guardians/confirm", input).getJSONObject("state");
+                if (!server.equals(baseUrl(p)) || !eventId.equals(state.optString("eventId"))
+                        || state.optLong("acknowledgedAt") <= 0) throw new ServerError(409);
+                saveGuardianStatusToPrefs(p, state);
+                post(callback, true, "보호자 확인을 기록했습니다.");
             } catch (Exception e) {
-                post(callback, false, "푸시 전송 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
+                post(callback, false, "확인하지 못했습니다. 최신 알림을 확인한 뒤 다시 눌러주세요.");
             }
         });
+    }
+
+    static void sendReturnStarted(Context c, Location location, Callback callback) {
+        sendEvent(c, "return-started", "RETURN_STARTED", location, 0, null, callback);
+    }
+
+    static void sendReturnCompleted(Context c, int minutes, Callback callback) {
+        sendEvent(c, "return-completed", "RETURN_COMPLETED", null, minutes, null, callback);
+    }
+
+    static void sendRouteDeviation(Context c, Location location, int metres, Callback callback) {
+        sendEvent(c, "route-deviation", "ROUTE_DEVIATION", location, metres, null, callback);
+    }
+
+    static void sendAiDangerAlert(Context c, String phrase, Location location, Callback callback) {
+        sendEvent(c, "ai-danger", "AI_DANGER", location, 0, phrase, callback);
+    }
+
+    private static void sendEvent(Context c, String endpoint, String type, Location location,
+                                  int amount, String phrase, Callback callback) {
+        SharedPreferences p = SafeWayPrefs.get(c);
+        boolean standalone = "AI_DANGER".equals(type) && !p.getBoolean(SafeWayPrefs.RETURNING, false);
+        String trip = standalone ? "" : p.getString(SafeWayPrefs.TRIP_ID, "");
+        if (!standalone && (trip.isEmpty() || !p.getBoolean(SafeWayPrefs.RETURNING, false))) {
+            post(callback, false, "진행 중인 귀가가 없습니다.");
+            return;
+        }
+        try {
+            String id = "RETURN_STARTED".equals(type) ? trip + ":start"
+                    : "RETURN_COMPLETED".equals(type) ? trip + ":end" : UUID.randomUUID().toString();
+            JSONObject data = standalone ? new JSONObject().put("tripId", "").put("standalone", true)
+                    : tripFields(p, location);
+            data.put("eventId", id);
+            if ("RETURN_COMPLETED".equals(type)) data.put("durationMinutes", Math.max(1, amount));
+            if ("ROUTE_DEVIATION".equals(type)) {
+                data.put("offRouteMeters", Math.max(1, amount))
+                        .put("body", "계획 경로에서 약 " + Math.max(1, amount) + "m 벗어났습니다. 상태를 확인해주세요.");
+            }
+            if ("AI_DANGER".equals(type) && p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_AI_EXCERPT, false)
+                    && phrase != null && !phrase.trim().isEmpty()) {
+                data.put("body", "AI 동행 중 위험 신호가 감지됐습니다. “" + truncateForAlert(phrase, 48) + "”");
+            }
+            GuardianOutbox.enqueue(p, "/alerts/" + endpoint, type, data, callback);
+        } catch (JSONException e) {
+            post(callback, false, "알림을 준비할 수 없습니다.");
+        }
+    }
+
+    private static synchronized JSONObject tripFields(SharedPreferences p, Location location) throws JSONException {
+        long seq = p.getLong(SafeWayPrefs.POSITION_SEQ, 0) + 1;
+        p.edit().putLong(SafeWayPrefs.POSITION_SEQ, seq).apply();
+        boolean live = p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true);
+        JSONObject data = new JSONObject().put("tripId", p.getString(SafeWayPrefs.TRIP_ID, ""))
+                .put("startedAt", p.getLong(SafeWayPrefs.START_TIME, 0))
+                .put("positionSeq", seq).put("shareLocation", live);
+        if (live && location != null) {
+            data.put("latitude", String.format(Locale.US, "%.7f", location.getLatitude()))
+                    .put("longitude", String.format(Locale.US, "%.7f", location.getLongitude()))
+                    .put("mapsLink", buildMapsLink(location)).put("fixAt", location.getTime());
+        }
+        if (p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true)) {
+            String dest = p.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
+            data.put("destination", dest)
+                    .put("expectedMinutes", p.getInt(SafeWayPrefs.EXPECTED_MINUTES, 0))
+                    .put("routePoints", compactRoutePoints(p.getString(SafeWayPrefs.ROUTE_LAST_POINTS, "")));
+            if (!dest.isEmpty()) {
+                data.put("routeLink", buildDirectionsLink(live ? location : null, getRouteDestination(p, dest)));
+            }
+        }
+        return data;
+    }
+
+    // Sharing choices can be narrowed while a request waits for connectivity.
+    static void applyScope(SharedPreferences p, JSONObject data) throws JSONException {
+        if (!p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true)) {
+            for (String field : new String[]{"latitude", "longitude", "mapsLink", "fixAt"}) data.remove(field);
+            if (data.optBoolean("shareLocation")) data.remove("routeLink");
+            data.put("shareLocation", false);
+        }
+        if (!p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true)) {
+            for (String field : new String[]{"destination", "routeLink", "routePoints", "expectedMinutes"}) data.remove(field);
+        }
+        if (!p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_AI_EXCERPT, false) && !data.has("offRouteMeters")) {
+            data.remove("body");
+        }
+    }
+
+    static void sendReturnLocationUpdate(Context c, Location location, Callback callback) {
+        sendUpdate(SafeWayPrefs.get(c), location, false, callback);
+    }
+
+    static void sendRouteUpdate(Context c, Location location) {
+        sendUpdate(SafeWayPrefs.get(c), location, true, null);
+    }
+
+    private static void sendUpdate(SharedPreferences p, Location location, boolean route, Callback callback) {
+        String trip = p.getString(SafeWayPrefs.TRIP_ID, "");
+        String link = p.getString(SafeWayPrefs.GUARDIAN_LINK_ID, "");
+        String server = baseUrl(p);
+        if (!p.getBoolean(SafeWayPrefs.RETURNING, false) || trip.isEmpty() || !GuardianOutbox.configuration(p).isEmpty()
+                || !link.equals(p.getString(SafeWayPrefs.TRIP_LINK_ID, ""))) return;
+        if (!route && (location == null || !p.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true)
+                || !shouldSendLiveLocationUpdate(trip, location))) return;
+        try {
+            JSONObject data = tripFields(p, location);
+            EXECUTOR.execute(() -> {
+                if (!trip.equals(p.getString(SafeWayPrefs.TRIP_ID, "")) || !p.getBoolean(SafeWayPrefs.RETURNING, false)
+                        || !server.equals(baseUrl(p)) || !link.equals(p.getString(SafeWayPrefs.GUARDIAN_LINK_ID, ""))) return;
+                boolean ok = false;
+                try {
+                    applyScope(p, data);
+                    request(server + (route ? "/alerts/return-route-update" : "/alerts/return-location-update"),
+                            withLink(p, data));
+                    ok = true;
+                } catch (Exception ignored) {
+                    synchronized (LIVE_LOCATION_UPDATE_LOCK) {
+                        if (lastTrip.equals(trip)) lastLiveLocationUpdateLatitude = Double.NaN;
+                    }
+                }
+                if (trip.equals(p.getString(SafeWayPrefs.TRIP_ID, "")) && p.getBoolean(SafeWayPrefs.RETURNING, false)) {
+                    p.edit().putBoolean(SafeWayPrefs.LOCATION_SYNC_FAILURE, !ok).apply();
+                    post(callback, ok, ok ? "보호자 상태 갱신" : "보호자 상태 갱신 실패");
+                }
+            });
+        } catch (JSONException error) {
+            post(callback, false, "위치 갱신을 준비하지 못했습니다.");
+        }
     }
 
     private static HttpURLConnection openJsonPost(String urlValue, JSONObject payload) throws Exception {
@@ -363,201 +448,16 @@ final class PushAlertClient {
         return connection;
     }
 
-    static void sendReturnCompleted(Context context, int durationMinutes, int expectedMinutes, Callback callback) {
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        String destination = prefs.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
-        String routeLink = prefs.getString(SafeWayPrefs.ROUTE_LAST_LINK, "");
-        String routePoints = compactRoutePoints(prefs.getString(SafeWayPrefs.ROUTE_LAST_POINTS, ""));
-        boolean shareRouteDetails = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true);
+    private static String lastTrip = "";
 
-        if (serverUrl.isEmpty() || guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "푸시 서버 주소 또는 보호자 토큰이 없습니다.");
-            return;
-        }
-
-        EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", guardianToken.trim());
-                payload.put("status", "completed");
-                payload.put("title", "SafeWay 귀가 완료");
-                payload.put("body", "안심귀가가 완료되었습니다. 무사히 도착했는지 확인하세요.");
-                payload.put("durationMinutes", String.valueOf(Math.max(1, durationMinutes)));
-                if (shareRouteDetails) {
-                    payload.put("expectedMinutes", String.valueOf(Math.max(0, expectedMinutes)));
-                    if (destination != null && !destination.trim().isEmpty()) {
-                        payload.put("destination", destination.trim());
-                    }
-                    if (routeLink != null && !routeLink.trim().isEmpty()) {
-                        payload.put("routeLink", routeLink.trim());
-                    }
-                    if (!routePoints.isEmpty()) {
-                        payload.put("routePoints", routePoints);
-                    }
-                }
-
-                URL url = new URL(serverUrl + "/alerts/return-completed");
-                connection = (HttpURLConnection) url.openConnection();
-                connection.setRequestMethod("POST");
-                connection.setConnectTimeout(6000);
-                connection.setReadTimeout(6000);
-                connection.setDoOutput(true);
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-                connection.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream output = connection.getOutputStream()) {
-                    output.write(bytes);
-                }
-
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "보호자에게 귀가 완료 알림을 요청했습니다.");
-                } else {
-                    post(callback, false, "귀가 완료 알림 실패: " + status);
-                }
-            } catch (Exception e) {
-                post(callback, false, "귀가 완료 알림 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-        });
-    }
-
-    static void sendRouteDeviation(Context context, Location location, int offRouteMeters, Callback callback) {
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        String destination = prefs.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
-        String routeDestination = getRouteDestination(prefs, destination);
-        String routePoints = compactRoutePoints(prefs.getString(SafeWayPrefs.ROUTE_LAST_POINTS, ""));
-        int expectedMinutes = prefs.getInt(SafeWayPrefs.ROUTE_EXPECTED_MINUTES, 0);
-        boolean shareLiveLocation = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true);
-        boolean shareRouteDetails = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true);
-
-        if (serverUrl.isEmpty() || guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "푸시 서버 주소 또는 보호자 토큰이 없습니다.");
-            return;
-        }
-        EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", guardianToken.trim());
-                payload.put("status", "deviated");
-                payload.put("title", "SafeWay 경로 이탈 감지");
-                boolean includeCurrentLocation = shareLiveLocation && location != null;
-                payload.put("body", "자녀가 설정한 귀가 경로에서 약 " + Math.max(1, offRouteMeters) + "m 벗어났습니다. "
-                        + (includeCurrentLocation ? "현재 위치를 확인하세요." : "바로 연락해 상태를 확인하세요."));
-                if (includeCurrentLocation) {
-                    payload.put("mapsLink", buildMapsLink(location));
-                    payload.put("latitude", String.format(Locale.US, "%.7f", location.getLatitude()));
-                    payload.put("longitude", String.format(Locale.US, "%.7f", location.getLongitude()));
-                }
-                payload.put("offRouteMeters", String.valueOf(Math.max(1, offRouteMeters)));
-                if (shareRouteDetails) {
-                    if (destination != null && !destination.trim().isEmpty()) {
-                        payload.put("destination", destination.trim());
-                        payload.put("routeLink", buildDirectionsLink(includeCurrentLocation ? location : null, routeDestination));
-                    }
-                    if (!routePoints.isEmpty()) {
-                        payload.put("routePoints", routePoints);
-                    }
-                    if (expectedMinutes > 0) {
-                        payload.put("expectedMinutes", String.valueOf(expectedMinutes));
-                    }
-                }
-
-                connection = openJsonPost(serverUrl + "/alerts/route-deviation", payload);
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "보호자에게 경로 이탈 알림을 요청했습니다.");
-                } else {
-                    post(callback, false, "경로 이탈 알림 실패: " + status + " " + readResponse(connection));
-                }
-            } catch (Exception e) {
-                post(callback, false, "경로 이탈 알림 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-        });
-    }
-
-    static void sendReturnLocationUpdate(Context context, Location location, Callback callback) {
-        if (location == null) {
-            return;
-        }
-
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        if (!prefs.getBoolean(SafeWayPrefs.RETURNING, false)
-                || !prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true)
-                || !shouldSendLiveLocationUpdate(location)) {
-            return;
-        }
-
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        String destination = prefs.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
-        String routeDestination = getRouteDestination(prefs, destination);
-        String routePoints = compactRoutePoints(prefs.getString(SafeWayPrefs.ROUTE_LAST_POINTS, ""));
-        int expectedMinutes = prefs.getInt(SafeWayPrefs.ROUTE_EXPECTED_MINUTES, 0);
-        boolean shareRouteDetails = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true);
-
-        if (serverUrl.isEmpty() || guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "푸시 서버 주소 또는 보호자 토큰이 없습니다.");
-            return;
-        }
-
-        EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", guardianToken.trim());
-                payload.put("status", "active");
-                payload.put("title", "SafeWay 실시간 위치");
-                payload.put("body", "안심귀가 중입니다. 위치가 실시간으로 업데이트되고 있습니다.");
-                payload.put("mapsLink", buildMapsLink(location));
-                if (shareRouteDetails) {
-                    if (destination != null && !destination.trim().isEmpty()) {
-                        payload.put("destination", destination.trim());
-                        payload.put("routeLink", buildDirectionsLink(location, routeDestination));
-                    }
-                    if (!routePoints.isEmpty()) {
-                        payload.put("routePoints", routePoints);
-                    }
-                    if (expectedMinutes > 0) {
-                        payload.put("expectedMinutes", String.valueOf(expectedMinutes));
-                    }
-                }
-                payload.put("latitude", String.format(Locale.US, "%.7f", location.getLatitude()));
-                payload.put("longitude", String.format(Locale.US, "%.7f", location.getLongitude()));
-
-                connection = openJsonPost(serverUrl + "/alerts/return-location-update", payload);
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "보호자 위치 상태를 업데이트했습니다.");
-                } else {
-                    post(callback, false, "보호자 위치 업데이트 실패: " + status + " " + readResponse(connection));
-                }
-            } catch (Exception e) {
-                post(callback, false, "보호자 위치 업데이트 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-        });
-    }
-
-    private static boolean shouldSendLiveLocationUpdate(Location location) {
+    private static boolean shouldSendLiveLocationUpdate(String trip, Location location) {
         long now = System.currentTimeMillis();
         synchronized (LIVE_LOCATION_UPDATE_LOCK) {
+            if (!trip.equals(lastTrip)) {
+                lastTrip = trip;
+                lastLiveLocationUpdateSentAt = 0;
+                lastLiveLocationUpdateLatitude = Double.NaN;
+            }
             if (now - lastLiveLocationUpdateSentAt < LIVE_LOCATION_UPDATE_INTERVAL_MS) {
                 return false;
             }
@@ -612,121 +512,14 @@ final class PushAlertClient {
         });
     }
 
-    static void sendAiDangerAlert(Context context, String userText, Location location, Callback callback) {
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String serverUrl = normalizeBaseUrl(prefs.getString(SafeWayPrefs.PUSH_SERVER_URL, ""));
-        String guardianToken = prefs.getString(SafeWayPrefs.GUARDIAN_PUSH_TOKEN, "");
-        String destination = prefs.getString(SafeWayPrefs.ROUTE_DESTINATION, "");
-        String routeDestination = getRouteDestination(prefs, destination);
-        String routeLink = prefs.getString(SafeWayPrefs.ROUTE_LAST_LINK, "");
-        String routePoints = compactRoutePoints(prefs.getString(SafeWayPrefs.ROUTE_LAST_POINTS, ""));
-        int expectedMinutes = prefs.getInt(SafeWayPrefs.ROUTE_EXPECTED_MINUTES, 0);
-        boolean shareLiveLocation = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_LIVE_LOCATION, true)
-                && prefs.getBoolean(SafeWayPrefs.RETURNING, false);
-        boolean shareRouteDetails = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_ROUTE_DETAILS, true);
-        boolean shareAiExcerpt = prefs.getBoolean(SafeWayPrefs.GUARDIAN_SHARE_AI_EXCERPT, false);
-
-        if (serverUrl.isEmpty() || guardianToken == null || guardianToken.trim().isEmpty()) {
-            post(callback, false, "푸시 서버 주소 또는 보호자 토큰이 없어 위험 알림을 보낼 수 없습니다.");
-            return;
-        }
-
+    static void sendTestAlert(SharedPreferences p, Callback callback) {
         EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
             try {
-                String utterance = shareAiExcerpt ? truncateForAlert(userText, 48) : "";
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", guardianToken.trim());
-                payload.put("status", "danger");
-                payload.put("title", "SafeWay AI 위험 감지");
-                payload.put("body", utterance.isEmpty()
-                        ? "자녀가 AI 통화 중 위험 신호를 보냈습니다. 현재 상태를 확인하세요."
-                        : "자녀가 AI 통화 중 \"" + utterance + "\"라고 말했습니다. 현재 상태를 확인하세요.");
-                if (shareLiveLocation && location != null) {
-                    payload.put("mapsLink", buildMapsLink(location));
-                    payload.put("latitude", String.format(Locale.US, "%.7f", location.getLatitude()));
-                    payload.put("longitude", String.format(Locale.US, "%.7f", location.getLongitude()));
-                    if (shareRouteDetails && (routeLink == null || routeLink.trim().isEmpty())) {
-                        payload.put("routeLink", buildDirectionsLink(location, routeDestination));
-                    }
-                }
-                if (shareRouteDetails) {
-                    if (routeLink != null && !routeLink.trim().isEmpty()) {
-                        payload.put("routeLink", routeLink.trim());
-                    } else if (destination != null && !destination.trim().isEmpty() && !(shareLiveLocation && location != null)) {
-                        payload.put("routeLink", buildDirectionsLink(null, routeDestination));
-                    }
-                    if (!routePoints.isEmpty()) {
-                        payload.put("routePoints", routePoints);
-                    }
-                    if (destination != null && !destination.trim().isEmpty()) {
-                        payload.put("destination", destination.trim());
-                    }
-                    if (expectedMinutes > 0) {
-                        payload.put("expectedMinutes", String.valueOf(expectedMinutes));
-                    }
-                }
-
-                connection = openJsonPost(serverUrl + "/alerts/ai-danger", payload);
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "보호자에게 AI 위험 감지 알림을 요청했습니다.");
-                } else {
-                    post(callback, false, "AI 위험 알림 실패: " + status + " " + readResponse(connection));
-                }
+                JSONObject result = request(baseUrl(p) + "/alerts/test", withLink(p, new JSONObject()));
+                if (!"accepted".equals(result.optString("delivery"))) throw new ServerError(502);
+                post(callback, true, "테스트 알림 발송 요청이 접수되었습니다.");
             } catch (Exception e) {
-                post(callback, false, "AI 위험 알림 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
-            }
-        });
-    }
-
-    static void sendTestAlert(String serverUrl, String guardianToken, Callback callback) {
-        String normalizedUrl = normalizeBaseUrl(serverUrl);
-        String token = guardianToken == null ? "" : guardianToken.trim();
-        if (normalizedUrl.isEmpty()) {
-            post(callback, false, "푸시 서버 주소를 입력해주세요.");
-            return;
-        }
-        if (token.isEmpty()) {
-            post(callback, false, "보호자 앱 푸시 토큰을 입력해주세요.");
-            return;
-        }
-
-        EXECUTOR.execute(() -> {
-            HttpURLConnection connection = null;
-            try {
-                JSONObject payload = new JSONObject();
-                payload.put("guardianToken", token);
-
-                URL url = new URL(normalizedUrl + "/alerts/test");
-                connection = (HttpURLConnection) url.openConnection();
-                connection.setRequestMethod("POST");
-                connection.setConnectTimeout(6000);
-                connection.setReadTimeout(6000);
-                connection.setDoOutput(true);
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-                byte[] bytes = payload.toString().getBytes(StandardCharsets.UTF_8);
-                connection.setFixedLengthStreamingMode(bytes.length);
-                try (OutputStream output = connection.getOutputStream()) {
-                    output.write(bytes);
-                }
-
-                int status = connection.getResponseCode();
-                if (status >= 200 && status < 300) {
-                    post(callback, true, "테스트 알림을 보냈습니다.");
-                } else {
-                    post(callback, false, "테스트 알림 실패: " + status + " " + readResponse(connection));
-                }
-            } catch (Exception e) {
-                post(callback, false, "테스트 알림 실패: " + e.getMessage());
-            } finally {
-                if (connection != null) {
-                    connection.disconnect();
-                }
+                post(callback, false, "테스트 알림 전송 실패 · 서버와 보호자 연결을 확인해주세요.");
             }
         });
     }
@@ -834,18 +627,27 @@ final class PushAlertClient {
         return new JSONObject(trimmed);
     }
 
-    static void saveGuardianStatusToPrefs(Context context, JSONObject state) {
-        if (state == null) {
-            return;
-        }
-        SharedPreferences prefs = SafeWayPrefs.get(context);
-        String status = state.optString("status", "").trim();
-        long updatedAt = state.optLong("updatedAt", System.currentTimeMillis());
-        if (updatedAt <= 0L) {
-            updatedAt = System.currentTimeMillis();
-        }
+    static JSONObject monitor(SharedPreferences prefs) {
+        try { return new JSONObject(prefs.getString(SafeWayPrefs.MONITOR_STATE, "{}")); }
+        catch (JSONException e) { return new JSONObject(); }
+    }
 
-        prefs.edit()
+    static synchronized boolean saveGuardianStatusToPrefs(SharedPreferences prefs, JSONObject state) {
+        long version = state.optLong("version", 0);
+        JSONObject old = monitor(prefs);
+        if (version <= 0 || version < old.optLong("version", 0)) return false;
+        String status = state.optString("status", "").trim();
+        long updatedAt = state.optLong("updatedAt", 0);
+        boolean newEvent = !old.optString("eventId").equals(state.optString("eventId"));
+        Object history = state.remove("history");
+        SharedPreferences.Editor edit = prefs.edit();
+        if (history instanceof JSONArray) {
+            edit.putString(SafeWayPrefs.GUARDIAN_ALERT_HISTORY_JSON, history.toString());
+            edit.putLong(SafeWayPrefs.MONITOR_SYNC_VERSION, version);
+        } else if ("unlinked".equals(status) || "linked".equals(status)) {
+            edit.remove(SafeWayPrefs.GUARDIAN_ALERT_HISTORY_JSON);
+        }
+        edit.putString(SafeWayPrefs.MONITOR_STATE, state.toString())
                 .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_TITLE, state.optString("title", ""))
                 .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_BODY, state.optString("body", ""))
                 .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_MAPS_LINK, state.optString("mapsLink", ""))
@@ -857,12 +659,8 @@ final class PushAlertClient {
                 .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LONGITUDE, state.optString("longitude", ""))
                 .putInt(SafeWayPrefs.LATEST_GUARDIAN_ALERT_EXPECTED_MINUTES, parsePositiveInt(state.optString("expectedMinutes", "")))
                 .putLong(SafeWayPrefs.LATEST_GUARDIAN_ALERT_UPDATED_AT, updatedAt)
-                .putString(SafeWayPrefs.GUARDIAN_ALERT_HISTORY_JSON, normalizeHistoryJson(state.optJSONArray("history")))
                 .apply();
-    }
-
-    private static String normalizeHistoryJson(JSONArray history) {
-        return history == null ? "[]" : history.toString();
+        return newEvent || "unlinked".equals(status) || "linked".equals(status);
     }
 
     private static String compactRoutePoints(String routePoints) {
@@ -919,7 +717,7 @@ final class PushAlertClient {
         return prefix + ": " + message;
     }
 
-    private static void post(Callback callback, boolean sent, String message) {
+    static void post(Callback callback, boolean sent, String message) {
         if (callback == null) {
             return;
         }

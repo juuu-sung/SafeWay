@@ -344,10 +344,13 @@ public class AiCallActivity extends AppCompatActivity implements TextToSpeech.On
         waitingForAi = true;
         speakButton.setEnabled(false);
         speakButton.setText("AI 응답 중");
+        String requestTrip = SafeWayPrefs.activeTrip(prefs);
         AiClient.sendChat(getAiServerUrl(), userText, mode, transcript, (ok, result, message) -> {
+            if (isFinishing() || isDestroyed() || finishingWithSummary) return;
             waitingForAi = false;
             speakButton.setEnabled(true);
             speakButton.setText("말하기");
+            if (!requestTrip.equals(SafeWayPrefs.activeTrip(prefs))) return;
             if (ok && result != null && !result.reply.trim().isEmpty()) {
                 applyAiResult(userText, result, localDanger);
             } else {
@@ -664,7 +667,7 @@ public class AiCallActivity extends AppCompatActivity implements TextToSpeech.On
             aiDangerAlertInFlight = false;
             if (sent) {
                 aiDangerAlertSent = true;
-                Toast.makeText(this, "위험 신호를 감지해 보호자에게 알림을 보냈습니다.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "위험 감지 · " + message, Toast.LENGTH_SHORT).show();
             } else if (message != null && !message.trim().isEmpty()) {
                 Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
             }

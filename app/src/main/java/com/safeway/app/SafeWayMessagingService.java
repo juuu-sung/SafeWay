@@ -5,7 +5,7 @@ import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
-import android.content.SharedPreferences;
+import org.json.JSONObject;
 import android.content.pm.PackageManager;
 import android.os.Build;
 
@@ -26,21 +26,28 @@ public class SafeWayMessagingService extends FirebaseMessagingService {
     @Override
     public void onMessageReceived(RemoteMessage message) {
         super.onMessageReceived(message);
-        String title = valueOrDefault(message.getData().get("title"), "SafeWay 보호자 알림");
-        String body = valueOrDefault(message.getData().get("body"), "안심귀가 알림이 도착했습니다.");
-        String mapsLink = message.getData().get("mapsLink");
-        String routeLink = message.getData().get("routeLink");
-        String routePoints = message.getData().get("routePoints");
-        String destination = message.getData().get("destination");
-        String status = message.getData().get("status");
-        String latitude = message.getData().get("latitude");
-        String longitude = message.getData().get("longitude");
-        String expectedMinutes = message.getData().get("expectedMinutes");
-        saveLatestGuardianAlert(title, body, mapsLink, routeLink, routePoints, destination, status, latitude, longitude, expectedMinutes);
-        showGuardianAlert(title, body);
+        JSONObject state = new JSONObject(message.getData());
+        String type = state.optString("eventType", state.optString("type"));
+        boolean test = "TEST".equals(type);
+        if (!test && !PushAlertClient.saveGuardianStatusToPrefs(SafeWayPrefs.get(this), state)) return;
+        int id = switch (type) {
+            case "TEST" -> 2002;
+            case "AI_DANGER" -> 2003;
+            case "ROUTE_DEVIATION" -> 2004;
+            case "RETURN_OVERDUE" -> 2005;
+            default -> GUARDIAN_ALERT_NOTIFICATION_ID;
+        };
+        if ("GUARDIAN_UNLINKED".equals(type) || "GUARDIAN_LINKED".equals(type)
+                || "RETURN_COMPLETED".equals(type) || "RETURN_STARTED".equals(type)) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null) for (int old = 2003; old <= 2005; old++) manager.cancel(old);
+        }
+        String title = state.optString("notificationTitle", state.optString("title", "SafeWay 보호자 알림"));
+        String body = state.optString("notificationBody", state.optString("body", "귀가 상태를 확인해주세요."));
+        showGuardianAlert(id, title, body);
     }
 
-    private void showGuardianAlert(String title, String body) {
+    private void showGuardianAlert(int id, String title, String body) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
                 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             return;
@@ -70,59 +77,7 @@ public class SafeWayMessagingService extends FirebaseMessagingService {
 
         NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (manager != null) {
-            manager.notify(GUARDIAN_ALERT_NOTIFICATION_ID, builder.build());
-        }
-    }
-
-    private String valueOrDefault(String value, String fallback) {
-        return value == null || value.trim().isEmpty() ? fallback : value;
-    }
-
-    private void saveLatestGuardianAlert(
-            String title,
-            String body,
-            String mapsLink,
-            String routeLink,
-            String routePoints,
-            String destination,
-            String status,
-            String latitude,
-            String longitude,
-            String expectedMinutes
-    ) {
-        SharedPreferences prefs = SafeWayPrefs.get(this);
-        String statusValue = status == null ? "" : status.trim();
-        boolean unlinked = "unlinked".equals(statusValue);
-        prefs.edit()
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_TITLE, title)
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_BODY, body)
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_MAPS_LINK, emptyIfNull(mapsLink))
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_LINK, emptyIfNull(routeLink))
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_POINTS, emptyIfNull(routePoints))
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_DESTINATION, emptyIfNull(destination))
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_STATUS, statusValue)
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LATITUDE, emptyIfNull(latitude))
-                .putString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LONGITUDE, emptyIfNull(longitude))
-                .putInt(SafeWayPrefs.LATEST_GUARDIAN_ALERT_EXPECTED_MINUTES, parsePositiveInt(expectedMinutes))
-                .putLong(SafeWayPrefs.LATEST_GUARDIAN_ALERT_UPDATED_AT, System.currentTimeMillis())
-                .apply();
-        if (unlinked) {
-            prefs.edit().putString(SafeWayPrefs.GUARDIAN_ALERT_HISTORY_JSON, "[]").apply();
-        }
-    }
-
-    private String emptyIfNull(String value) {
-        return value == null ? "" : value;
-    }
-
-    private int parsePositiveInt(String value) {
-        if (value == null || value.trim().isEmpty()) {
-            return 0;
-        }
-        try {
-            return Math.max(0, Integer.parseInt(value.trim()));
-        } catch (NumberFormatException ignored) {
-            return 0;
+            manager.notify(id, builder.build());
         }
     }
 }

@@ -431,16 +431,19 @@ public class RouteActivity extends AppCompatActivity {
 
     private void requestRouteFromServer(String serverUrl, LatLng origin, LatLng destination, Location location, String destinationText) {
         final String requestedRouteMode = selectedRouteMode;
+        final String requestedTrip = SafeWayPrefs.activeTrip(prefs);
         final long requestedId = ++routeRequestId;
         executor.execute(() -> {
             try {
                 RouteResponse selectedRoute = fetchRouteFromServer(serverUrl, origin, destination, null, requestedRouteMode);
-                if (requestedId != routeRequestId || !requestedRouteMode.equals(selectedRouteMode)) {
+                if (!requestedTrip.equals(SafeWayPrefs.activeTrip(prefs))
+                        || requestedId != routeRequestId || !requestedRouteMode.equals(selectedRouteMode)) {
                     return;
                 }
                 if (selectedRoute.points.size() < 2) {
                     mainHandler.post(() -> {
-                        if (requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
+                        if (requestedTrip.equals(SafeWayPrefs.activeTrip(prefs))
+                                && requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
                             showLocalFallbackRoute(
                                     origin,
                                     destination,
@@ -457,7 +460,8 @@ public class RouteActivity extends AppCompatActivity {
                 List<AppDatabase.DangerMemo> dangerMemos = findDangerMemosNearRoute(selectedRoute.points);
                 if (!selectedRoute.fallback && !dangerMemos.isEmpty()) {
                     mainHandler.post(() -> {
-                        if (requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
+                        if (requestedTrip.equals(SafeWayPrefs.activeTrip(prefs))
+                                && requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
                             routeStatusText.setText("위험 메모를 피해 경로를 다시 계산하는 중입니다.");
                         }
                     });
@@ -479,7 +483,8 @@ public class RouteActivity extends AppCompatActivity {
                 final boolean avoided = avoidanceApplied;
                 final List<AppDatabase.DangerMemo> remainingDangerMemos = findDangerMemosNearRoute(route.points);
                 mainHandler.post(() -> {
-                    if (requestedId != routeRequestId || !requestedRouteMode.equals(selectedRouteMode)) {
+                    if (!requestedTrip.equals(SafeWayPrefs.activeTrip(prefs))
+                            || requestedId != routeRequestId || !requestedRouteMode.equals(selectedRouteMode)) {
                         return;
                     }
                     routePoints = route.points;
@@ -510,7 +515,7 @@ public class RouteActivity extends AppCompatActivity {
                     }
                     appendDangerMemoWarning(remainingDangerMemos);
                     if (prefs.getBoolean(SafeWayPrefs.RETURNING, false)) {
-                        PushAlertClient.sendReturnStarted(this, location, null);
+                        PushAlertClient.sendRouteUpdate(this, location);
                     }
                     Toast.makeText(
                             this,
@@ -520,7 +525,8 @@ public class RouteActivity extends AppCompatActivity {
                 });
             } catch (Exception e) {
                 mainHandler.post(() -> {
-                    if (requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
+                    if (requestedTrip.equals(SafeWayPrefs.activeTrip(prefs))
+                            && requestedId == routeRequestId && requestedRouteMode.equals(selectedRouteMode)) {
                         showLocalFallbackRoute(
                                 origin,
                                 destination,
@@ -754,7 +760,7 @@ public class RouteActivity extends AppCompatActivity {
         prefs.edit().putString(SafeWayPrefs.ROUTE_LAST_LINK, routeLink).apply();
         updateRouteText();
         if (prefs.getBoolean(SafeWayPrefs.RETURNING, false)) {
-            PushAlertClient.sendReturnStarted(this, location, null);
+            PushAlertClient.sendRouteUpdate(this, location);
         }
         openKakaoRouteUriWithFallback(location, destinationLatLng, routeLink);
     }
@@ -793,7 +799,7 @@ public class RouteActivity extends AppCompatActivity {
         prefs.edit().putString(SafeWayPrefs.ROUTE_LAST_LINK, routeLink).apply();
         updateRouteText();
         if (prefs.getBoolean(SafeWayPrefs.RETURNING, false)) {
-            PushAlertClient.sendReturnStarted(this, location, null);
+            PushAlertClient.sendRouteUpdate(this, location);
         }
         openKakaoRouteUriWithFallback(location, destinationLatLng, routeLink);
     }

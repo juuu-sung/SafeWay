@@ -51,7 +51,7 @@ http://10.0.2.2:8080
 ```
 
 실제 휴대폰에서 테스트할 때는 같은 와이파이의 PC IP 또는 HTTPS 배포 주소를 사용합니다.
-단, 현재 Android 네트워크 설정은 보안을 위해 임의의 HTTP IP를 막고 있으므로 실제 휴대폰 테스트는 `ngrok` 같은 HTTPS 주소를 권장합니다.
+현재 개발용 Android 네트워크 설정은 HTTP도 허용합니다. 민감한 위치·연동 정보가 오가므로 기기 간 시험에는 전용 HTTPS 주소와 합성 데이터를 사용하세요.
 
 ## API
 
@@ -60,13 +60,14 @@ POST /guardians/pairing-code
 Content-Type: application/json
 ```
 
-보호자 기기에서 6자리 연동 코드를 만듭니다. 코드는 서버 메모리에 10분 동안만 보관됩니다.
+보호자 기기에서 6자리 연동 코드를 만듭니다. 기기에서 생성한 monitorKey를 저장해 두고 이 기기에서만 사용합니다. 코드는 10분 내에 한 번만 사용할 수 있고 새로 발급하면 이전 코드는 만료됩니다.
 
 ```json
 {
   "guardianName": "엄마",
   "guardianPhone": "01012345678",
   "guardianRelation": "부모님",
+  "monitorKey": "<guardian-device-generated-uuid>",
   "guardianToken": "guardian-device-fcm-token"
 }
 ```
@@ -76,7 +77,7 @@ POST /guardians/link
 Content-Type: application/json
 ```
 
-자녀 기기에서 6자리 코드를 입력해 보호자 토큰을 자동 저장할 때 사용합니다.
+사용자 기기에서 6자리 코드를 입력합니다. 응답의 guardianToken과 linkId를 함께 저장합니다. 진행 중인 귀가가 있으면 먼저 귀가를 완료한 뒤 연동을 교체합니다.
 
 ```json
 {
@@ -113,42 +114,56 @@ Content-Type: application/json
 }
 ```
 
-```http
-POST /alerts/return-started
-Content-Type: application/json
-```
+### 귀가 사건과 갱신
+
+서버와 두 앱을 같은 버전으로 사용하세요. 새 연동에는 발송자용 `linkId`와 보호자 기기에서 보관하는 `monitorKey`가 따로 필요합니다. 기기 키는 코드 발급 전에 생성하며 상대 앱으로 넘기지 않습니다. 앱의 `guardianToken`은 보호자 FCM 주소입니다. 키·토큰의 실제 값은 로그나 저장소에 남기지 마세요.
+
+| 요청 | 추가로 필요한 값 | 동작 |
+|---|---|---|
+| `POST /alerts/return-started` | `tripId`, `startedAt`, `eventId` | 시작을 귀가별로 한 번 기록합니다. 공유된 `expectedMinutes`가 1~1440분이면 예정 시각을 한 번 계산합니다. |
+| `POST /alerts/return-location-update` | `tripId`, `startedAt`, `positionSeq` | 위치만 갱신합니다. `fixAt`은 좌표 측정 시각입니다. |
+| `POST /alerts/return-route-update` | 위 갱신과 동일 | 기존 세션의 경로 정보만 바꿉니다. |
+| `POST /alerts/route-deviation` | 귀가 식별 값, `eventId`, `offRouteMeters` | 경로 이탈 사건을 기록합니다. |
+| `POST /alerts/ai-danger` | 귀가 식별 값과 `eventId` | 귀가 밖의 독립 사건은 `standalone=true`와 빈 `tripId`를 사용합니다. |
+| `POST /alerts/return-completed` | 귀가 식별 값, `eventId`, `durationMinutes` | 완료 후에는 같은 귀가의 갱신을 거부합니다. |
+| `POST /alerts/test` | 발송자 키만 사용 | 테스트 푸시는 상태·이력·확인 시각을 변경하지 않습니다. |
+
+위 요청은 공통으로 `guardianToken`과 `linkId`를 보냅니다. 같은 사건을 다시 요청할 때 `eventId`를 바꾸지 마세요. `startedAt`과 `fixAt` 등 시각은 Unix 밀리초입니다. 아래 값은 형식을 설명하기 위한 가상의 값입니다. 실행 시 현재 시각과 테스트용 연동 정보를 사용합니다.
 
 ```json
 {
-  "guardianToken": "guardian-device-fcm-token",
-  "title": "SafeWay 안심귀가 알림",
-  "body": "안심귀가가 시작되었습니다. 알림을 눌러 현재 위치를 확인하세요.",
-  "mapsLink": "http://m.map.kakao.com/scheme/look?p=37.5665%2C126.9780",
-  "routeLink": "http://m.map.kakao.com/scheme/route?sp=37.5665%2C126.9780&ep=37.5701%2C126.9820&by=foot",
-  "destination": "우리 집",
-  "latitude": "37.5665000",
-  "longitude": "126.9780000"
+  "guardianToken": "<guardian-token>",
+  "linkId": "<sender-link-id>",
+  "tripId": "<trip-uuid>",
+  "eventId": "<trip-uuid>:start",
+  "startedAt": 1797235200000,
+  "expectedMinutes": 20,
+  "positionSeq": 1,
+  "shareLocation": true,
+  "fixAt": 1797235200000,
+  "latitude": "37.0000000",
+  "longitude": "127.0000000"
 }
 ```
 
-```http
-POST /alerts/return-location-update
-Content-Type: application/json
-```
+좌표·경로 필드는 갱신 시 공유를 허용한 현재 값을 묶어 보냅니다. `positionSeq`는 귀가 안에서 단조 증가합니다. 요청이 역순으로 도착하면 이전 경로와 위치는 반영하지 않습니다. 이미 닫힌 귀가나 오래된 요청은 409, 연동 키 불일치는 403, 형식 오류는 400, 저장 장애는 503으로 구분합니다. 기존에 처리한 같은 사건은 `duplicate=true`로 다시 응답할 수 있습니다.
 
-안심귀가 진행 중 사용자 기기가 주기적으로 현재 위치를 저장합니다. 이 API는 보호자 폰에 푸시 알림을 계속 띄우지 않고, `/guardians/status` 조회 시 최신 위치만 갱신합니다.
+### 보호자 모니터와 확인
 
-```json
-{
-  "guardianToken": "guardian-device-fcm-token",
-  "mapsLink": "http://m.map.kakao.com/scheme/look?p=37.5665%2C126.9780",
-  "routeLink": "http://m.map.kakao.com/scheme/route?sp=37.5665%2C126.9780&ep=37.5701%2C126.9820&by=foot",
-  "destination": "우리 집",
-  "latitude": "37.5665000",
-  "longitude": "126.9780000",
-  "status": "active"
-}
-```
+| 요청 | `guardianToken` 외 입력 | 결과 |
+|---|---|---|
+| `POST /guardians/status` | `monitorKey`, 선택적으로 `knownVersion` | 최신 상태와 최근 사건 최대 120개. 같은 버전에는 `unchanged=true` |
+| `POST /guardians/confirm` | `monitorKey`, `tripId`, `eventId` | 화면에 표시한 최신 사건의 최초 확인 시각을 기록합니다. 오래된 사건은 409입니다. |
+| `POST /guardians/delivery` | `linkId`, `tripId` | 발송자에게 현재 사건의 전달 상태와 확인 시각만 반환합니다. |
+| `POST /guardians/retry` | `linkId`, `tripId`, `eventId` | 15분 안에 최신 실패 건을 수동으로 다시 요청합니다. 만료된 실패 건은 410입니다. |
+| `POST /guardians/unlink` | `linkId` | 좌표·이력·예약 요청을 제거하고 늦은 요청을 차단합니다. |
+
+응답에서 `ok=true`는 서버 처리가 성공한 경우입니다. `delivery`는 `pending`, `retrying`, `accepted`, `failed`를 구별합니다. `accepted`는 FCM 발송 요청 접수입니다. 보호자가 직접 확인하면 `acknowledgedAt`이 양수가 됩니다. 새 사건이 발생하면 다시 확인할 수 있습니다.
+
+서버는 시작할 때와 이후 5초 간격으로 도착 예정 시각과 재시도 대기 건을 검사합니다. 각 사건의 최초 발송이 실패하면 5초, 15초, 45초씩 기다려 추가로 최대 3회 요청합니다. 다음 검사 시점에 실행하므로 실제 간격에는 차이가 있습니다. 새 사건이 오면 최신 사건을 우선하고 현재 위험 상태를 함께 보냅니다. 확인·완료·연동 해제에 따라 과거 발송을 중단합니다.
+
+`SAFEWAY_DATA_DIR`이 가리키는 디렉터리의 `guardian-return-states.json`에 상태와 재시도 정보를 저장합니다. 설정을 생략하면 `server/data`를 사용합니다. 파일을 여러 서버 프로세스가 동시에 작성하지 않도록 하세요. 서버 실행과 별개로 `server` 디렉터리에서 `npm test`를 실행하면 실제 FCM 발송 없이 검사할 수 있습니다.
+
 
 ```http
 POST /ai/chat

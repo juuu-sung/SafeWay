@@ -1,0 +1,21 @@
+{
+  "recorded_at": "2026-10-18T21:06:06+09:00",
+  "base_commit": "be7196f41697b82dd2750d1db17942515f785313",
+  "working_tree_changes": [
+    " M app/src/androidTest/java/com/safeway/app/NavigationInstrumentation.java",
+    " M app/src/main/java/com/safeway/app/GuardianActivity.java",
+    " M app/src/main/res/layout/activity_guardian.xml",
+    "?? audit/",
+    "?? test-results/"
+  ],
+  "sha256": {
+    "app/src/androidTest/java/com/safeway/app/NavigationInstrumentation.java": "a50dcb1fed37b24b5066932620285718e5e435a652b8d0b8a1309bf29879acca",
+    "app/src/main/java/com/safeway/app/WalkingNavigator.java": "dbaca43848758383505ee720ea7cf49c002a597e5b8c6cb36106a6c306a7b384",
+    "app/src/main/java/com/safeway/app/WalkingNavigationState.java": "f0d385a1fafe85f7c756657a2a8c5e0125fb4d320ae1b75935c4164e37c7b023",
+    "app/src/main/java/com/safeway/app/WalkingRouteClient.java": "2e7c46dbaac7a8997a88cb5c87c86fe4b14d69782881f3ef981a2d6cbf6e9758",
+    "app/build/outputs/apk/debug/app-debug.apk": "1d4b09f05605accdc5958f5975b4dd12cc603f560803a64f0ee26a7ffff2f402",
+    "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk": "ae00ebe94421d9f53d2112c8d7e45adf9a6f89f7e2fc8a82431ffe31eb177f6e"
+  },
+  "android_assertions_passed": 52,
+  "navigation_engine_assertions_passed": 19
+}

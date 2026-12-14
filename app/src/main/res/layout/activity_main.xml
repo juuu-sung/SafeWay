@@ -163,7 +163,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="18dp"
-                android:text="시작하면 보호자에게 푸시 알림이 전송됩니다."
+                android:text="@string/guardian_start_info"
                 android:textColor="@color/safeway_muted"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -223,6 +223,35 @@
                     android:layout_height="8dp"
                     android:background="@drawable/bg_progress_fill" />
             </FrameLayout>
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/guardianDeliveryPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/guardianDeliveryText"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="@color/safeway_ink"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/retryGuardianDeliveryButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:layout_marginTop="10dp"
+                android:text="@string/guardian_retry"
+                android:visibility="gone" />
         </LinearLayout>
 
         <LinearLayout

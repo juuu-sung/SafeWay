@@ -22,10 +22,11 @@ google-services.json
 # Server dependencies, runtime env, and private credentials
 server/node_modules/
 server/.env
-server/.env.local
+server/.env.*
+!server/.env.example
 server/*service-account*.json
 server/*firebase-adminsdk*.json
-server/data/*.json
+server/data/
 
 # Local backups and diagnostics
 backups/

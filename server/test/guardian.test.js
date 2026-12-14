@@ -284,6 +284,38 @@ test("실제 임시 파일 복원, 푸시 본문 크기 제한, 전송 키 비�
   assert.ok(!raw.includes(f.linkId) && !raw.includes("monitorHash"));
 });
 
+test("최초 발송과 재시도는 위치·경로·발화 원문을 제외하고 보호자 조회에만 제공", async () => {
+  const f = await setup();
+  await f.start();
+  const sensitive = {
+    latitude: "37.123", longitude: "127.456", fixAt: f.now(),
+    mapsLink: "mock://private-map", routeLink: "mock://private-route",
+    routePoints: "37.123,127.456", destination: "private-destination", body: "private-phrase",
+  };
+  const attempts = [];
+  f.send = async message => {
+    attempts.push(message.data);
+    if (attempts.length === 1) throw new Error("offline");
+  };
+  await f.event("ai-danger", "danger", sensitive);
+  f.advance(5000);
+  await f.tick();
+  assert.equal(attempts.length, 2);
+  for (const data of attempts) {
+    assert.equal(data.eventId, "danger");
+    assert.equal(data.type, "AI_DANGER");
+    assert.ok(data.body && data.title);
+    for (const field of Object.keys(sensitive)) {
+      if (field !== "body") assert.ok(!Object.hasOwn(data, field));
+    }
+    assert.doesNotMatch(JSON.stringify(data), /private-|37\.123|127\.456/);
+  }
+  const status = await f.status();
+  for (const field of ["latitude", "longitude", "routePoints", "destination", "body"]) {
+    assert.equal(status[field], sensitive[field]);
+  }
+});
+
 test("무응답 전송도 재시도하며 확인한 이벤트는 재발송하지 않음", async () => {
   const f = await setup(undefined, 12);
   f.send = () => new Promise(() => {});

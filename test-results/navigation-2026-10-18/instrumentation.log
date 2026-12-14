@@ -1,0 +1,9 @@
+PASS: navigationStateAndFailures (8 assertions)
+PASS: delayedResponseCannotOverwriteDestination (3 assertions)
+PASS: consecutiveDestinations_A_B_C_D (12 assertions)
+PASS: consecutiveDestinations_A_B_C_A (12 assertions)
+PASS: http503PreservesActiveRoute (6 assertions)
+PASS: automaticRerouteCannotOverwriteCompletedReturn (4 assertions)
+PASS: successfulReroute (3 assertions)
+PASS: backgroundService (4 assertions)
+PASS: 52 Android navigation assertions

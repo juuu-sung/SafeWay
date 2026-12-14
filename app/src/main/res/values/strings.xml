@@ -1,3 +1,6 @@
 <resources>
     <string name="app_name">SafeWay</string>
+    <string name="guardian_start_info">귀가를 시작하면 보호자에게 알림을 요청합니다.</string>
+    <string name="guardian_retry">보호자 알림 다시 보내기</string>
+    <string name="guardian_confirm">이 알림을 확인했습니다</string>
 </resources>

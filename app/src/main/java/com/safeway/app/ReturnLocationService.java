@@ -35,6 +35,7 @@ public class ReturnLocationService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        GuardianOutbox.resume(SafeWayPrefs.get(this));
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
     }
 

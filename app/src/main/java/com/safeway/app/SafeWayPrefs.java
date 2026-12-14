@@ -7,6 +7,16 @@ final class SafeWayPrefs {
     static final String PREFS = "safeway_prefs";
     static final String RETURNING = "returning";
     static final String START_TIME = "start_time";
+    static final String TRIP_ID = "trip_id";
+    static final String TRIP_LINK_ID = "trip_link_id";
+    static final String POSITION_SEQ = "trip_position_seq";
+    static final String GUARDIAN_LINK_ID = "guardian_link_id";
+    static final String MONITOR_KEY = "guardian_monitor_key";
+    static final String MONITOR_STATE = "guardian_monitor_state";
+    static final String MONITOR_SYNC_VERSION = "guardian_monitor_sync_version";
+    static final String DELIVERY_RESULT = "guardian_delivery_result";
+    static final String DELIVERY_QUEUE = "guardian_delivery_queue";
+    static final String LOCATION_SYNC_FAILURE = "guardian_location_sync_failure";
     static final String EXPECTED_MINUTES = "expected_minutes";
     static final String APP_THEME = "app_theme";
     static final String USED_AI_CALL = "used_ai_call";
@@ -59,5 +69,9 @@ final class SafeWayPrefs {
 
     static SharedPreferences get(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    static String activeTrip(SharedPreferences prefs) {
+        return prefs.getBoolean(RETURNING, false) ? prefs.getString(TRIP_ID, "") : "";
     }
 }

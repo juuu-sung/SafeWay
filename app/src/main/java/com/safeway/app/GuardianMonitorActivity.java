@@ -60,7 +60,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
     private static final String STATUS_DANGER = "danger";
     private static final String STATUS_LINKED = "linked";
     private static final String STATUS_UNLINKED = "unlinked";
-    private static final String STATUS_NOTICE = "notice";
+    private static final String STATUS_OVERDUE = "overdue";
     private static final String LOCATION_ADDRESS_LOADING = "주소 확인 중...";
     private static final String LOCATION_ADDRESS_UNAVAILABLE = "주소를 확인할 수 없습니다.";
     private static final long GUARDIAN_STATUS_REFRESH_INTERVAL_MS = 5000L;
@@ -74,7 +74,10 @@ public class GuardianMonitorActivity extends AppCompatActivity {
     private final ExecutorService addressExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
-    private AppDatabase db;
+    private TextView eventText;
+    private View confirmButton;
+    private boolean confirming;
+    private String refreshWarning = "";
 
     private TextView statusBadge;
     private TextView updatedText;
@@ -125,7 +128,8 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         BottomNav.bind(this, GuardianMonitorActivity.class);
 
         prefs = SafeWayPrefs.get(this);
-        db = new AppDatabase(this);
+        eventText = findViewById(R.id.monitorEventText);
+        confirmButton = findViewById(R.id.confirmGuardianEventButton);
         FcmTokenManager.refreshDeviceToken(this);
         statusBadge = findViewById(R.id.monitorStatusBadge);
         updatedText = findViewById(R.id.monitorUpdatedText);
@@ -197,6 +201,8 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         guardianStatusRefreshInFlight = true;
         PushAlertClient.fetchLatestGuardianStatus(this, (ok, message) -> {
             guardianStatusRefreshInFlight = false;
+            if (isFinishing() || isDestroyed()) return;
+            refreshWarning = ok ? "" : message;
             renderLatestAlert();
             if (showToast) {
                 Toast.makeText(this, message, ok ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG).show();
@@ -252,16 +258,19 @@ public class GuardianMonitorActivity extends AppCompatActivity {
     }
 
     private void renderLatestAlert() {
-        String title = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_TITLE, "");
-        String body = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_BODY, "");
-        String status = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_STATUS, "");
-        String destination = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_DESTINATION, "");
-        String latitude = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LATITUDE, "");
-        String longitude = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LONGITUDE, "");
-        String routeLink = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_LINK, "");
-        String routePoints = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_POINTS, "");
-        int expectedMinutes = prefs.getInt(SafeWayPrefs.LATEST_GUARDIAN_ALERT_EXPECTED_MINUTES, 0);
-        long updatedAt = prefs.getLong(SafeWayPrefs.LATEST_GUARDIAN_ALERT_UPDATED_AT, 0L);
+        JSONObject state = PushAlertClient.monitor(prefs);
+        String title = state.optString("title");
+        String body = state.optString("body");
+        String status = state.optString("status");
+        String destination = state.optString("destination");
+        String latitude = state.optString("latitude");
+        String longitude = state.optString("longitude");
+        String routeLink = state.optString("routeLink");
+        String routePoints = state.optString("routePoints");
+        int expectedMinutes = state.optInt("expectedMinutes");
+        long updatedAt = state.optLong("updatedAt");
+        long startedAt = state.optLong("startedAt");
+        renderConfirmation(state);
 
         currentLatLng = parseLatLng(latitude, longitude);
         guardianRoutePoints = parseRoutePoints(routePoints);
@@ -278,14 +287,12 @@ public class GuardianMonitorActivity extends AppCompatActivity {
 
         boolean linked = STATUS_LINKED.equals(status);
         boolean unlinked = STATUS_UNLINKED.equals(status);
-        boolean notice = STATUS_NOTICE.equals(status);
         boolean completed = STATUS_COMPLETED.equals(status);
         boolean deviated = STATUS_DEVIATED.equals(status);
         boolean danger = STATUS_DANGER.equals(status);
-        boolean active = STATUS_ACTIVE.equals(status) || deviated
-                || (!completed && !linked && !unlinked && !notice && hasAnyLink());
-        boolean late = active && expectedMinutes > 0 && updatedAt > 0L
-                && System.currentTimeMillis() - updatedAt > expectedMinutes * 60000L;
+        boolean active = "active".equals(state.optString("tripStatus"));
+        boolean late = GuardianProtocol.overdue(active, state.optLong("expectedArrivalAt"), System.currentTimeMillis())
+                || (active && state.optLong("overdueAt") > 0);
 
         if (unlinked) {
             applyStatus("연동 해제", R.drawable.bg_warning_soft, R.color.safeway_warning);
@@ -297,7 +304,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
             descriptionText.setText(nonEmpty(body, "자녀 기기와 보호자 모니터가 연결되었습니다."));
         } else if (completed) {
             applyStatus("완료", R.drawable.bg_success, R.color.white);
-            titleText.setText("무사히 귀가 완료");
+            titleText.setText("귀가 완료 처리됨");
             descriptionText.setText(nonEmpty(body, "안심귀가가 완료되었습니다. 무사히 도착했는지 확인하세요."));
         } else if (deviated) {
             applyStatus("경로 이탈", R.drawable.bg_danger, R.color.white);
@@ -324,17 +331,17 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         updatedText.setText(updatedAt > 0L
                 ? "마지막 업데이트 " + formatRelativeTime(updatedAt) + " · " + dateTimeFormat.format(new Date(updatedAt))
                 : "마지막 업데이트 정보 없음");
+        if (!refreshWarning.isEmpty()) updatedText.append("\n" + refreshWarning);
         renderLocationMeta(linked, unlinked, destination, latitude, longitude);
-        renderProgress(completed, active, late, updatedAt, expectedMinutes);
-        renderTimeline(linked, unlinked, completed, active, late, updatedAt, expectedMinutes, destination);
+        renderProgress(completed, active, late, startedAt, expectedMinutes);
         renderHistoryCalendar();
-        renderRecentEvents(linked, unlinked, completed, active, late, updatedAt, destination);
+        renderRecentEvents(state, destination);
         renderMap();
     }
 
     private void renderEmptyState() {
         applyStatus("대기", R.drawable.bg_primary_soft, R.color.safeway_primary);
-        updatedText.setText("최근 알림 없음");
+        updatedText.setText(refreshWarning.isEmpty() ? "최근 알림 없음" : refreshWarning);
         titleText.setText("아직 진행 중인 귀가가 없습니다.");
         descriptionText.setText("자녀가 안심귀가를 시작하면 위치와 경로 상태가 표시됩니다.");
         locationMetaText.setText("현재 위치 정보 없음");
@@ -421,7 +428,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         });
     }
 
-    private void renderProgress(boolean completed, boolean active, boolean late, long updatedAt, int expectedMinutes) {
+    private void renderProgress(boolean completed, boolean active, boolean late, long startedAt, int expectedMinutes) {
         if (!completed && !active) {
             progressPanel.setVisibility(View.GONE);
             return;
@@ -435,64 +442,80 @@ public class GuardianMonitorActivity extends AppCompatActivity {
             updateProgressWidth(100);
             return;
         }
-        if (expectedMinutes <= 0 || updatedAt <= 0L) {
+        if (expectedMinutes <= 0 || startedAt <= 0L) {
             progressTitleText.setText(late ? "확인 필요" : "귀가 진행");
-            progressDetailText.setText("예상 시간이 없어 진행률 대신 마지막 위치를 기준으로 확인합니다.");
-            updateProgressWidth(12);
+            progressDetailText.setText("도착 예정 시간이 공유되지 않았습니다.");
+            updateProgressWidth(0);
             return;
         }
 
-        long elapsedMinutes = Math.max(0, (System.currentTimeMillis() - updatedAt) / 60000L);
+        long elapsedMinutes = GuardianProtocol.elapsedMinutes(startedAt, System.currentTimeMillis());
         int percent = (int) Math.min(100, elapsedMinutes * 100 / expectedMinutes);
         long remaining = expectedMinutes - elapsedMinutes;
         progressTitleText.setText(late ? "예상 시간 초과" : "귀가 진행");
         progressDetailText.setText(late
-                ? "예상 " + expectedMinutes + "분을 지났습니다. 마지막 위치를 확인하세요."
+                ? elapsedMinutes + "분 경과 · " + Math.max(0, -remaining) + "분 초과 · 예상 " + expectedMinutes + "분"
                 : elapsedMinutes + "분 경과 · 약 " + Math.max(1, remaining) + "분 남음 · 예상 " + expectedMinutes + "분");
-        updateProgressWidth(Math.max(8, percent));
+        updateProgressWidth(percent);
     }
 
-    private void renderTimeline(boolean linked, boolean unlinked, boolean completed, boolean active, boolean late, long updatedAt,
-                                int expectedMinutes, String destination) {
-        timelineList.removeAllViews();
-        String timeText = updatedAt > 0L ? dateTimeFormat.format(new Date(updatedAt)) : "시간 정보 없음";
-        if (unlinked) {
-            timelineList.addView(createInfoRow("보호자 연동 해제", timeText + " 자녀 기기와의 연결이 종료되었습니다."));
-            timelineList.addView(createInfoRow("다시 연결하려면", "자녀 기기와 새 연동 코드를 사용해주세요."));
+    private void renderConfirmation(JSONObject state) {
+        String eventId = state.optString("eventId");
+        String trip = state.optString("tripId");
+        if (eventId.isEmpty()) {
+            eventText.setVisibility(View.GONE);
+            confirmButton.setVisibility(View.GONE);
             return;
         }
-        if (linked) {
-            timelineList.addView(createInfoRow("보호자 연동 완료", timeText + " 자녀 기기와 연결되었습니다."));
-            timelineList.addView(createInfoRow("다음 단계", "자녀가 안심귀가를 시작하면 위치와 경로 알림을 받습니다."));
-            return;
-        }
-        if (completed) {
-            timelineList.addView(createInfoRow("귀가 완료", timeText + " 완료 알림을 받았습니다."));
-            if (destination != null && !destination.trim().isEmpty()) {
-                timelineList.addView(createInfoRow("도착지 확인", destination.trim()));
+        long ack = state.optLong("acknowledgedAt");
+        StringBuilder info = new StringBuilder();
+        if (state.optLong("startedAt") > 0) {
+            info.append("귀가 시작 ").append(dateTimeFormat.format(new Date(state.optLong("startedAt"))));
+            if (state.optLong("expectedArrivalAt") > 0) {
+                info.append(" · 예정 ").append(shortTimeFormat.format(new Date(state.optLong("expectedArrivalAt"))));
             }
-            return;
+            info.append('\n');
         }
-        if (active) {
-            timelineList.addView(createInfoRow("안심귀가 시작", timeText + " 시작 알림을 받았습니다."));
-            timelineList.addView(createInfoRow(currentLatLng == null ? "위치 확인 대기" : "현재 위치 수신",
-                    currentLatLng == null ? "위치가 수신되면 지도에 표시됩니다." : "지도에서 마지막 위치를 확인할 수 있습니다."));
-            if (expectedMinutes > 0) {
-                timelineList.addView(createInfoRow(late ? "예상 시간 초과" : "예상 시간 설정", "예상 소요 시간 " + expectedMinutes + "분"));
-            }
-            return;
+        if (state.optLong("lastFixAt") > 0) {
+            long fix = state.optLong("lastFixAt");
+            info.append("마지막 위치 측정 ").append(formatRelativeTime(fix))
+                    .append(" (").append(shortTimeFormat.format(new Date(fix))).append(")\n");
         }
-        timelineList.addView(createInfoRow("알림 수신", timeText + " 보호자 알림을 받았습니다."));
+        if (state.optLong("dangerAt") > 0) info.append("위험 감지 · ");
+        if (state.optLong("deviatedAt") > 0) info.append("경로 이탈 · ");
+        if (state.optLong("overdueAt") > 0) info.append("예정 시간 초과 · ");
+        if (info.toString().endsWith(" · ")) {
+            info.setLength(info.length() - 3);
+            info.append('\n');
+        }
+        info.append(GuardianProtocol.eventName(state.optString("eventType"))).append(" 알림");
+        info.append(ack > 0 ? " 확인 완료 · " + shortTimeFormat.format(new Date(ack)) : " · 확인 전");
+        eventText.setText(info.toString());
+        eventText.setVisibility(View.VISIBLE);
+        confirmButton.setVisibility(ack > 0 ? View.GONE : View.VISIBLE);
+        confirmButton.setEnabled(!confirming);
+        // Confirm the exact event rendered to the guardian, even if a push arrives during the tap.
+        confirmButton.setOnClickListener(v -> {
+            if (confirming) return;
+            confirming = true;
+            confirmButton.setEnabled(false);
+            PushAlertClient.confirmGuardian(prefs, trip, eventId, (ok, message) -> {
+                confirming = false;
+                if (isFinishing() || isDestroyed()) return;
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                renderLatestAlert();
+                if (!ok) refreshLatestAlertFromServer(false);
+            });
+        });
     }
 
-    private void renderRecentEvents(boolean linked, boolean unlinked, boolean completed, boolean active, boolean late, long updatedAt, String destination) {
+    private void renderRecentEvents(JSONObject state, String destination) {
         recentEventsList.removeAllViews();
-        String state = unlinked ? "연동 해제" : linked ? "연동됨" : completed ? "완료" : late ? "시간 초과" : active ? "귀가 중" : "알림";
-        String when = updatedAt > 0L ? dateTimeFormat.format(new Date(updatedAt)) : "시간 정보 없음";
-        String desc = destination == null || destination.trim().isEmpty()
-                ? when
-                : when + "\n도착지: " + destination.trim();
-        recentEventsList.addView(createInfoRow(state, desc));
+        String title = state.optString("eventId").isEmpty() ? nonEmpty(state.optString("title"), "알림")
+                : GuardianProtocol.eventName(state.optString("eventType"));
+        String when = dateTimeFormat.format(new Date(state.optLong("eventAt", state.optLong("updatedAt"))));
+        if (!destination.isEmpty()) when += "\n도착지: " + destination;
+        recentEventsList.addView(createInfoRow(title, when));
     }
 
     private void renderHistoryCalendar() {
@@ -532,7 +555,6 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         Set<String> seen = new HashSet<>();
         loadServerHistoryEntries(entries, seen);
         addLatestGuardianAlertEntry(entries, seen);
-        addLocalReturnRecordEntries(entries, seen);
         entries.sort((first, second) -> {
             long firstSort = first.sortMillis();
             long secondSort = second.sortMillis();
@@ -558,45 +580,12 @@ public class GuardianMonitorActivity extends AppCompatActivity {
     }
 
     private void addLatestGuardianAlertEntry(List<GuardianHistoryEntry> entries, Set<String> seen) {
-        String status = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_STATUS, "");
-        if (!isReturnHistoryStatus(status)) {
-            return;
-        }
-        GuardianHistoryEntry entry = new GuardianHistoryEntry();
-        entry.status = status;
-        entry.title = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_TITLE, "");
-        entry.body = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_BODY, "");
-        entry.destination = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_DESTINATION, "");
-        entry.routeLink = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_LINK, "");
-        entry.routePoints = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_POINTS, "");
-        entry.latitude = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LATITUDE, "");
-        entry.longitude = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_LONGITUDE, "");
-        entry.expectedMinutes = prefs.getInt(SafeWayPrefs.LATEST_GUARDIAN_ALERT_EXPECTED_MINUTES, 0);
-        entry.updatedAt = prefs.getLong(SafeWayPrefs.LATEST_GUARDIAN_ALERT_UPDATED_AT, 0L);
-        entry.dateKey = entry.updatedAt > 0L ? dayFormat.format(new Date(entry.updatedAt)) : dayFormat.format(new Date());
+        JSONObject current = PushAlertClient.monitor(prefs);
+        if (current.optString("eventId").isEmpty()) return;
+        GuardianHistoryEntry entry = GuardianHistoryEntry.fromGuardianJson(current, dayFormat);
+        entry.updatedAt = current.optLong("eventAt", entry.updatedAt);
+        entry.dateKey = dayFormat.format(new Date(entry.updatedAt));
         addHistoryEntry(entries, seen, entry);
-    }
-
-    private void addLocalReturnRecordEntries(List<GuardianHistoryEntry> entries, Set<String> seen) {
-        if (db == null) {
-            return;
-        }
-        for (AppDatabase.ReturnRecord record : db.getReturnRecords()) {
-            GuardianHistoryEntry entry = new GuardianHistoryEntry();
-            entry.sourceKey = "local-" + record.id;
-            entry.status = STATUS_COMPLETED;
-            entry.title = "귀가 완료";
-            entry.body = record.startTime + " → " + record.endTime + " · 소요 " + record.durationMinutes + "분";
-            entry.destination = record.routeDestination;
-            entry.routeLink = record.routeLink;
-            entry.routePoints = record.actualRoutePoints;
-            entry.expectedMinutes = record.expectedMinutes;
-            entry.durationMinutes = record.durationMinutes;
-            entry.dateKey = record.createdDate == null || record.createdDate.trim().isEmpty()
-                    ? dayFormat.format(new Date())
-                    : record.createdDate.trim();
-            addHistoryEntry(entries, seen, entry);
-        }
     }
 
     private void addHistoryEntry(List<GuardianHistoryEntry> entries, Set<String> seen, GuardianHistoryEntry entry) {
@@ -829,7 +818,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         return STATUS_ACTIVE.equals(status)
                 || STATUS_COMPLETED.equals(status)
                 || STATUS_DEVIATED.equals(status)
-                || STATUS_DANGER.equals(status);
+                || STATUS_DANGER.equals(status) || STATUS_OVERDUE.equals(status);
     }
 
     private String historyTitle(GuardianHistoryEntry entry) {
@@ -845,6 +834,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         if (STATUS_DANGER.equals(entry.status)) {
             return "AI 위험 신호 감지";
         }
+        if (STATUS_OVERDUE.equals(entry.status)) return "도착 예정 시간 초과";
         return "안심귀가 진행";
     }
 
@@ -858,6 +848,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         if (STATUS_DANGER.equals(entry.status)) {
             return "위험";
         }
+        if (STATUS_OVERDUE.equals(entry.status)) return "지연";
         return "진행";
     }
 
@@ -1051,7 +1042,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
                 return;
             }
             ViewGroup.LayoutParams params = progressFill.getLayoutParams();
-            params.width = Math.max(dp(8), parentWidth * Math.max(0, Math.min(100, percent)) / 100);
+            params.width = parentWidth * Math.max(0, Math.min(100, percent)) / 100;
             progressFill.setLayoutParams(params);
         });
     }
@@ -1166,13 +1157,6 @@ public class GuardianMonitorActivity extends AppCompatActivity {
         return value == null || value.trim().isEmpty();
     }
 
-    private boolean hasAnyLink() {
-        String routeLink = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_ROUTE_LINK, "");
-        String mapsLink = prefs.getString(SafeWayPrefs.LATEST_GUARDIAN_ALERT_MAPS_LINK, "");
-        return (routeLink != null && !routeLink.trim().isEmpty())
-                || (mapsLink != null && !mapsLink.trim().isEmpty());
-    }
-
     private LatLng parseDestinationFromRouteLink(String routeLink) {
         if (routeLink == null || routeLink.trim().isEmpty()) {
             return null;
@@ -1280,7 +1264,7 @@ public class GuardianMonitorActivity extends AppCompatActivity {
             entry.offRouteMeters = parsePositiveInt(item.optString("offRouteMeters", ""));
             entry.updatedAt = item.optLong("updatedAt", 0L);
             entry.dateKey = entry.updatedAt > 0L ? dayFormat.format(new Date(entry.updatedAt)) : "";
-            entry.sourceKey = "server-" + entry.status + "-" + entry.updatedAt + "-" + entry.destination;
+            entry.sourceKey = item.optString("eventId", "server-" + entry.status + "-" + entry.updatedAt);
             return entry;
         }
 

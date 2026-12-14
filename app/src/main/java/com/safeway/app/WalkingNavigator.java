@@ -196,6 +196,7 @@ final class WalkingNavigator {
                             .putInt(SafeWayPrefs.ROUTE_LAST_DISTANCE_METERS, (int) Math.round(route.distance))
                             .putInt(SafeWayPrefs.ROUTE_EXPECTED_MINUTES, Math.max(1, (int) Math.ceil(route.seconds / 60)))
                             .putBoolean(SafeWayPrefs.ROUTE_NAVIGABLE, true).apply();
+                    PushAlertClient.sendRouteUpdate(context, currentLocation);
                     reload();
                     warning = route.warning;
                     retryAt = SystemClock.elapsedRealtime() + 30000;
@@ -222,12 +223,12 @@ final class WalkingNavigator {
 
     private void alertDeviation(Location location) {
         long now = System.currentTimeMillis();
-        if (alertInFlight || now - prefs.getLong(SafeWayPrefs.NAV_ALERT_TIME, 0) < 300000) return;
+        if (alertInFlight || now - prefs.getLong(SafeWayPrefs.NAV_ALERT_TIME, 0) < 300000
+                || !GuardianOutbox.configuration(prefs).isEmpty()
+                || GuardianOutbox.pending(prefs, "ROUTE_DEVIATION")) return;
         alertInFlight = true;
-        // Throttle attempts too, so an unavailable push server cannot cause a request storm.
-        prefs.edit().putLong(SafeWayPrefs.NAV_ALERT_TIME, now).apply();
         PushAlertClient.sendRouteDeviation(context, location, (int) Math.round(progress.deviation),
-                (sent, message) -> main.post(() -> alertInFlight = false));
+                (sent, message) -> alertInFlight = false);
     }
 
     private void say(String id, String text) {

@@ -1,0 +1,9 @@
+{
+  "ro.build.version.release": "15",
+  "ro.build.version.sdk": "35",
+  "ro.product.cpu.abi": "arm64-v8a",
+  "ro.build.fingerprint": "google/sdk_gphone64_arm64/emu64a:15/AE3A.240806.036/12592187:user/release-keys",
+  "ro.boot.qemu.avd_name": "SafeWay_Navigation_Test",
+  "device": "emulator-5580",
+  "network": "Wi-Fi and mobile data disabled; route server uses 127.0.0.1"
+}
